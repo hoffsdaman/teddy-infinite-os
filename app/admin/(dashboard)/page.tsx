@@ -97,6 +97,8 @@ export default async function DashboardPage() {
   const lastRun = sync.map((r) => r.last_run_at).filter(Boolean).sort().at(-1) ?? null;
   const syncStale = !lastRun || now - new Date(lastRun).getTime() > SYNC_STALE_MS;
   const syncErrors = sync.filter((r) => r.last_status?.startsWith("error"));
+  const syncWarnings = sync.filter((r) => r.last_status?.startsWith("warning"));
+  const syncIssue = syncErrors[0] ?? syncWarnings[0];
 
   return (
     <>
@@ -228,13 +230,13 @@ export default async function DashboardPage() {
           <MetricCard
             label="Shopify sync"
             value={
-              <span className={syncStale || syncErrors.length ? "u-err" : "u-ok"}>
-                {syncStale ? "Stale" : syncErrors.length ? "Error" : "Healthy"}
+              <span className={syncStale || syncErrors.length ? "u-err" : syncWarnings.length ? "u-warn" : "u-ok"}>
+                {syncStale ? "Stale" : syncErrors.length ? "Error" : syncWarnings.length ? "Needs attention" : "Healthy"}
               </span>
             }
             sub={
               lastRun
-                ? `last run ${timeAgo(lastRun)}${syncErrors.length ? ` · ${syncErrors[0].last_status}` : ""}`
+                ? `last run ${timeAgo(lastRun)}${syncIssue ? ` · ${syncIssue.last_status}` : ""}`
                 : "never run"
             }
             href="/admin/settings/agents"
