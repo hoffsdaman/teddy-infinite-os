@@ -23,6 +23,7 @@ export type EntityResult = {
   highWater: string | null;
   ok: boolean;
   error?: string;
+  skipped?: string[]; // records left out of an otherwise successful run, with why
 };
 
 const toCents = (amount: string | null | undefined): number =>
@@ -68,14 +69,16 @@ async function getSince(entity: Entity, full: boolean): Promise<string> {
   return (data?.last_sync as string | undefined) ?? EPOCH;
 }
 
-async function writeState(entity: Entity, highWater: string | null, ok: boolean, error?: string) {
+// `warning` marks a run that succeeded but skipped some records; it is shown
+// on the admin dashboard so a skipped record is visible, not silent.
+async function writeState(entity: Entity, highWater: string | null, ok: boolean, error?: string, warning?: string) {
   await companyOs.from("shopify_sync_state").upsert(
     {
       entity,
       // Only advance the high-water mark on success, and never move it backward.
       ...(ok && highWater ? { last_sync: highWater } : {}),
       last_run_at: new Date().toISOString(),
-      last_status: ok ? "ok" : `error: ${error ?? "unknown"}`.slice(0, 200),
+      last_status: (ok ? (warning ? `warning: ${warning}` : "ok") : `error: ${error ?? "unknown"}`).slice(0, 200),
       updated_at: new Date().toISOString(),
     },
     { onConflict: "entity" },
@@ -124,7 +127,16 @@ function personRow(c: CustomerNode) {
 // people.email is unique and case-insensitive (citext), so inserting the Shopify
 // customer as a new row would clash; claim the existing unlinked row instead so
 // the upsert on shopify_customer_id updates it.
-async function linkExistingPeopleByEmail(customers: { id: string; email: string | null }[]): Promise<void> {
+//
+// One case cannot be claimed: the Shopify customer is *already* linked to a
+// different contact (e.g. they first bought with only a phone number, emailed
+// support, then added that email in Shopify). Linking would break the unique
+// shopify_customer_id, so that customer is skipped and returned — the two
+// contacts need merging by hand — instead of failing the whole run.
+async function linkExistingPeopleByEmail(
+  customers: { id: string; email: string | null }[],
+): Promise<Map<string, string>> {
+  const skipped = new Map<string, string>(); // gid → reason
   const gidByEmail = new Map<string, string>();
   for (const c of customers) if (c.email) gidByEmail.set(c.email.toLowerCase(), c.id);
   const emails = [...gidByEmail.keys()];
@@ -135,13 +147,28 @@ async function linkExistingPeopleByEmail(customers: { id: string; email: string 
       .in("email", batch)
       .is("shopify_customer_id", null);
     if (error) throw new Error(`match people by email: ${error.message}`);
-    for (const p of (data ?? []) as Array<{ id: string; email: string }>) {
-      const gid = gidByEmail.get(p.email.toLowerCase());
-      if (!gid) continue;
-      const { error: uerr } = await companyOs.from("people").update({ shopify_customer_id: gid }).eq("id", p.id);
-      if (uerr) throw new Error(`link ${p.email}: ${uerr.message}`);
+    const matches = ((data ?? []) as Array<{ id: string; email: string }>)
+      .map((p) => ({ ...p, gid: gidByEmail.get(p.email.toLowerCase()) }))
+      .filter((m): m is { id: string; email: string; gid: string } => !!m.gid);
+    if (!matches.length) continue;
+
+    const { data: taken, error: terr } = await companyOs
+      .from("people")
+      .select("id, shopify_customer_id")
+      .in("shopify_customer_id", matches.map((m) => m.gid));
+    if (terr) throw new Error(`check linked customers: ${terr.message}`);
+    const takenGids = new Set(((taken ?? []) as Array<{ shopify_customer_id: string }>).map((t) => t.shopify_customer_id));
+
+    for (const m of matches) {
+      if (takenGids.has(m.gid)) {
+        skipped.set(m.gid, `${m.email} is two contacts (merge them)`);
+        continue;
+      }
+      const { error: uerr } = await companyOs.from("people").update({ shopify_customer_id: m.gid }).eq("id", m.id);
+      if (uerr) skipped.set(m.gid, `${m.email}: ${uerr.message}`);
     }
   }
+  return skipped;
 }
 
 async function syncCustomers(full: boolean): Promise<EntityResult> {
@@ -166,17 +193,54 @@ async function syncCustomers(full: boolean): Promise<EntityResult> {
       if (!highWater || node.updatedAt > highWater) highWater = node.updatedAt;
     }
 
-    await linkExistingPeopleByEmail(nodes);
+    const skipped = await linkExistingPeopleByEmail(nodes);
+    const upsert = (rows: ReturnType<typeof personRow>[]) =>
+      companyOs.from("people").upsert(rows, { onConflict: "shopify_customer_id", count: "exact" });
+
     let written = 0;
-    for (const batch of chunk(nodes, CHUNK)) {
-      const { error, count } = await companyOs
-        .from("people")
-        .upsert(batch.map(personRow), { onConflict: "shopify_customer_id", count: "exact" });
-      if (error) throw new Error(error.message);
-      written += count ?? batch.length;
+    for (const batch of chunk(nodes.filter((n) => !skipped.has(n.id)), CHUNK)) {
+      const { error, count } = await upsert(batch.map(personRow));
+      if (!error) {
+        written += count ?? batch.length;
+        continue;
+      }
+      // One bad row fails the whole batch. Retry row by row so a single
+      // customer is skipped and reported rather than blocking everyone else.
+      for (const n of batch) {
+        const { error: rerr } = await upsert([personRow(n)]);
+        if (rerr) skipped.set(n.id, `${n.email ?? n.id}: ${rerr.message}`);
+        else written += 1;
+      }
     }
-    await writeState("customers", highWater, true);
-    return { entity: "customers", fetched: nodes.length, written, since, highWater, ok: true };
+
+    // Still refresh a skipped customer's other details, minus the clashing
+    // email, so their record is not frozen while the duplicate waits for a merge.
+    for (const n of nodes.filter((n) => skipped.has(n.id))) {
+      const { email: _email, ...rest } = personRow(n);
+      await upsert([rest as ReturnType<typeof personRow>]);
+    }
+
+    // Hold the high-water mark just before the earliest skipped customer, so
+    // they are retried (and keep showing as a warning) every run until fixed.
+    let mark = highWater;
+    if (skipped.size) {
+      const earliest = nodes.filter((n) => skipped.has(n.id)).map((n) => n.updatedAt).sort()[0];
+      if (earliest) mark = new Date(new Date(earliest).getTime() - 1000).toISOString();
+    }
+    const reasons = [...skipped.values()];
+    const warning = reasons.length
+      ? `skipped ${reasons.length} customer${reasons.length === 1 ? "" : "s"}: ${reasons.join("; ")}`
+      : undefined;
+    await writeState("customers", mark, true, undefined, warning);
+    return {
+      entity: "customers",
+      fetched: nodes.length,
+      written,
+      since,
+      highWater: mark,
+      ok: true,
+      ...(reasons.length ? { skipped: reasons } : {}),
+    };
   } catch (err) {
     const error = err instanceof Error ? err.message : "unknown";
     await writeState("customers", highWater, false, error);
